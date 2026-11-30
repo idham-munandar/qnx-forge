@@ -1,6 +1,55 @@
 # QNX Forge — Progress
 
-Last updated: 30 Nov 2026 (phase 2 completed the same evening as phase 1).
+Last updated: 30 Nov 2026 (phase 3 completed the same evening as phases 1–2).
+
+## Phase 3 — DONE and verified end-to-end (flagship workload + kernel trace + polish)
+
+- **Flagship workload** (`payload/msgpass.c`): a QNX-native
+  client/server pair using the microkernel IPC primitives —
+  `ChannelCreate` / `ConnectAttach` / `MsgSend` / `MsgReceive` /
+  `MsgReply`. The client times synchronous round trips with
+  `ClockCycles()`; every reply carries an FNV-1a checksum of the
+  payload that the client verifies. Two phases per run: 64 B × 1,500
+  and 1 KiB × 400 = **1,900 messages, 0 errors** in every proof run.
+  The server thread's base priority is 10, the client's is 21, and
+  the server reports its effective priority from inside the
+  receive/reply window: **21 — priority inheritance, measured**.
+  Cross-compiled with qcc at run time, copied to the guest over the
+  SSH runner, executed on target; stats are parsed into
+  `out/ssh-results.json` (`workload` key) and rendered in
+  `out/report.html` as a dedicated latency table (min/avg/p50/p95/
+  p99/max per phase).
+- **Kernel trace — captured and decoded.** The stock image boots the
+  instrumented kernel (`procnto-smp-instr`) and ships `tracelogger`,
+  so no image changes were needed. While the workload runs, the
+  runner captures an 8-second wide-event trace in the guest
+  (`tracelogger -s 8 -S 8M -F 1 -w`, kernel-call class filtered out),
+  fetches `trace.kev` back over SSH, and the report decodes it on the
+  host with the SDP's `traceprinter` into a busiest-threads table
+  (pid:tid, process name from `PROCCREATE_NAME` events, priorities
+  seen, event count, share). Final proof run: **1,149,589 bytes,
+  ~40k events decoded**; the two busiest threads in the whole system
+  are the workload's own client (8,469 events) and server
+  (4,134) — and the server thread's trace record shows priorities
+  **10 and 21**, independently corroborating the inheritance the
+  workload itself reported. Full decode kept as `out/trace.txt`.
+- **Polish**: README rewritten to submission quality — pipeline
+  description, the workload with a measured results table, "What the
+  report proves", and the phase-2 sshd/OpenSSL/TCG diagnosis written
+  up as a Troubleshooting section with the CPU-model matrix.
+  `DEMO-SCRIPT.md` added: a timed (2:45) shot-by-shot script for the
+  <3-minute demo video, with pre-roll checklist and fallbacks —
+  recordable on 11 Dec with no further planning. CLI `--help` epilog
+  and docstring updated to match.
+- **Final proof run (30 Nov 2026, ~19:52 WIB)**: full
+  `./qnx-forge run` exited 0, **overall report PASS, all 13 check
+  rows PASS** (7 serial-log + 6 SSH, incl. the flagship workload).
+  Boot-to-banner 8.0 s (TCG, IvyBridge). Workload this run: 64 B —
+  min 22.5 / avg 33.5 / p50 27.6 / p95 62.7 / p99 160.7 / max 712.4
+  µs; 1 KiB — min 28.5 / avg 34.1 / p50 32.2 / p95 48.9 / p99 89.9 /
+  max 130.2 µs; 1,900 messages, 0 errors, server effective prio 21.
+  (Numbers jitter a few µs between runs under TCG; the README table
+  cites an earlier proof run — both are real captured output.)
 
 ## Phase 2 — DONE and verified end-to-end (networking + sshd + SSH runner)
 
@@ -77,22 +126,25 @@ Last updated: 30 Nov 2026 (phase 2 completed the same evening as phase 1).
 
 ## Stubbed / not yet built
 
-- QNX-native flagship workload (message-passing / priority demo
-  cross-compiled with qcc, baked into the image) — phase 3 content; the
-  phase-2 payload is a uname/pid smoke test only.
-- Kernel trace capture + thread/priority table in the report.
-- `--help` polish, examples directory, screenshots for the README.
-- Codelab (separate deliverable, planned 8 Dec) and demo video (11 Dec).
+- Screenshots for the README (to be captured during the 11 Dec video
+  session from the same run).
+- Codelab (separate deliverable, planned 8 Dec) and demo video
+  (11 Dec, script ready in DEMO-SCRIPT.md).
 
-## Next steps (phase 3, build window 1–6 Dec)
+## Next steps (submission path)
 
-1. Write the QNX-native C workload (MsgSend/MsgReceive + priorities),
-   cross-compile with qcc, run it via the SSH test-runner (or bake into
-   the image) and fold its results into the report.
-2. Demo polish: README screenshots, example session output, `--help`
-   text review.
-3. Devpost prep: project description, demo script, repo hygiene.
-4. Freeze features 6 Dec; codelab 8 Dec; video 11 Dec; submit 13 Dec.
+1. **8 Dec** — write the companion codelab (Best Codelab lane,
+   $3,500): teach the zero-to-tested-target workflow end to end; it
+   must not collide with the existing competitor's WSL2/kernel-trace
+   tutorial — ours is the tooling workflow.
+2. **11 Dec** — record the demo video from DEMO-SCRIPT.md (<3 min,
+   public YouTube, no copyrighted music).
+3. **12 Dec** — final repo pass: push the fresh public repo (MIT
+   license detectable in About), cold-read the build/run
+   instructions, draft the Devpost submission (Developer Tooling
+   category; codelab URL in the bonus field; point reviewers at
+   `payload/msgpass.c`, the report, and the trace evidence).
+4. **13 Dec** — submit on Devpost (hard deadline 15 Dec 14:00 ET).
 
 ## Blockers
 

@@ -3,8 +3,10 @@
 
 Pipeline: check the SDP/toolchain environment -> build (or reuse) a QNX 8.0
 x86_64 target image with mkqnximage -> boot it headlessly in QEMU with serial
-log capture -> wait for the "Startup complete" / login banner -> emit an HTML
-health report.
+log capture -> wait for the "Startup complete" / login banner -> run in-guest
+checks over SSH (including the flagship MsgSend/MsgReply message-passing
+workload, with a kernel trace captured while it runs) -> emit an HTML health
+report.
 
 Stdlib only. See README.md for usage.
 """
@@ -236,12 +238,27 @@ def run_remote(port, remote, timeout=30, data=None):
         return None, "", "timeout"
 
 
+def run_remote_bin(port, remote, timeout=60):
+    """Like run_remote but returns stdout as raw bytes (file fetch)."""
+    try:
+        p = subprocess.run(ssh_base_cmd(port) + [remote],
+                           capture_output=True, timeout=timeout)
+        return p.returncode, p.stdout, p.stderr.decode(errors="replace")
+    except subprocess.TimeoutExpired:
+        return None, b"", "timeout"
+
+
 def build_payload(args, env):
-    """Cross-compile the test payload with qcc; return (binary, error)."""
-    src = PROJECT_DIR / "payload" / "hello_qnx.c"
+    """Cross-compile the smoke payload with qcc; return (binary, error)."""
+    return build_one_payload(args, env, "hello_qnx.c", "hello_qnx")
+
+
+def build_one_payload(args, env, src_name, out_name):
+    """Cross-compile one payload/<src_name> with qcc."""
+    src = PROJECT_DIR / "payload" / src_name
     outdir = Path(args.workdir) / "payload"
     outdir.mkdir(parents=True, exist_ok=True)
-    binary = outdir / "hello_qnx"
+    binary = outdir / out_name
     qcc = shutil.which("qcc", path=env.get("PATH", ""))
     if not qcc:
         return None, "qcc not found in SDP environment"
@@ -251,6 +268,100 @@ def build_payload(args, env):
     if p.returncode != 0:
         return None, (p.stdout + p.stderr).strip()[-400:]
     return binary, ""
+
+
+PHASE_RE = re.compile(
+    r"phase msg_bytes=(\d+) iterations=(\d+) errors=(\d+)"
+    r"(?: min_us=([\d.]+) avg_us=([\d.]+) p50_us=([\d.]+)"
+    r" p95_us=([\d.]+) p99_us=([\d.]+) max_us=([\d.]+))?")
+TOTAL_RE = re.compile(
+    r"total_messages=(\d+) total_errors=(\d+) server_effective_prio=(-?\d+)")
+
+
+def run_msgpass(args, port, results, add):
+    """Transfer + run the flagship message-passing workload on the guest.
+
+    If tracelogger exists in the guest, an 8-second kernel trace is
+    captured while the workload runs and the .kev file is fetched into
+    the out dir for the report's kernel-trace section. Trace problems
+    never fail the workload check; they are recorded in
+    results["trace"] and documented in the report instead.
+    """
+    name = "Flagship workload: native message passing (MsgSend/MsgReply)"
+    env = sdp_env(Path(args.sdp).expanduser())
+    binary, perr = build_one_payload(args, env, "msgpass.c", "msgpass")
+    if binary is None:
+        add(name, False, f"qcc build failed: {perr}")
+        return
+    rc, _, err = run_remote(
+        port, "cat > /tmp/msgpass && chmod 755 /tmp/msgpass",
+        timeout=60, data=binary.read_bytes())
+    if rc != 0:
+        add(name, False,
+            f"transfer to guest failed: {err.strip()[:200]}")
+        return
+
+    rc, out, _ = run_remote(port, "command -v tracelogger", timeout=15)
+    have_logger = rc == 0 and "tracelogger" in out
+    trace = {"captured": False, "error": ""}
+    if have_logger:
+        remote = ("tracelogger -s 8 -S 8M -F 1 -w -f /tmp/forge.kev "
+                  "2>/tmp/forge-trace.err & sleep 1; /tmp/msgpass; wait; "
+                  "cat /tmp/forge-trace.err")
+    else:
+        trace["error"] = "tracelogger not present in the guest image"
+        remote = "/tmp/msgpass"
+    rc, out, err = run_remote(port, remote, timeout=300)
+
+    raw = "\n".join(
+        line for line in out.splitlines()
+        if line.startswith(("workload=", "phase ", "total_messages=",
+                            "QNX_FORGE_MSGPASS_OK")))
+    phases = []
+    for m in PHASE_RE.finditer(out):
+        ph = {"msg_bytes": int(m.group(1)),
+              "iterations": int(m.group(2)),
+              "errors": int(m.group(3))}
+        if m.group(4) is not None:
+            for k, g in zip(("min_us", "avg_us", "p50_us", "p95_us",
+                             "p99_us", "max_us"), m.groups()[3:]):
+                ph[k] = float(g)
+        phases.append(ph)
+    tm = TOTAL_RE.search(out)
+    total_messages = int(tm.group(1)) if tm else 0
+    total_errors = int(tm.group(2)) if tm else -1
+    eff_prio = int(tm.group(3)) if tm else None
+    ok = ("QNX_FORGE_MSGPASS_OK" in out and total_errors == 0
+          and len(phases) == 2)
+    detail = ""
+    if len(phases) == 2 and "avg_us" in phases[0]:
+        detail = (f"{total_messages:,} round trips · 64 B avg "
+                  f"{phases[0]['avg_us']:.1f} µs · 1 KiB avg "
+                  f"{phases[1]['avg_us']:.1f} µs")
+    if eff_prio is not None:
+        detail += (f" · server effective prio {eff_prio} "
+                   f"(base 10 — priority inheritance)")
+    if not ok and not detail:
+        detail = f"workload did not complete cleanly (rc={rc})"
+    add(name, ok, detail, raw)
+    results["workload"] = {
+        "phases": phases, "total_messages": total_messages,
+        "total_errors": total_errors,
+        "server_effective_prio": eff_prio, "raw": raw}
+
+    if have_logger:
+        rc2, kev, _ = run_remote_bin(port, "cat /tmp/forge.kev",
+                                     timeout=120)
+        if rc2 == 0 and kev:
+            (Path(args.out) / "trace.kev").write_bytes(kev)
+            trace = {"captured": True, "kev_file": "trace.kev",
+                     "kev_bytes": len(kev), "error": ""}
+            log(f"kernel trace captured: {len(kev):,} bytes "
+                f"(trace.kev)")
+        else:
+            trace["error"] = ("tracelogger ran, but the .kev file "
+                              "could not be read back from the guest")
+    results["trace"] = trace
 
 
 def run_ssh_tests(args):
@@ -306,6 +417,8 @@ def run_ssh_tests(args):
             rc, out, _ = run_remote(port, "/tmp/hello_qnx")
             add("QNX-native payload runs on target",
                 rc == 0 and "QNX_FORGE_PAYLOAD_OK" in out, "", out)
+
+    run_msgpass(args, port, results, add)
     return results
 
 
@@ -392,6 +505,108 @@ def cmd_boot(args):
 
 
 # --------------------------------------------------------------- report ----
+def parse_trace_lines(lines):
+    """Aggregate traceprinter output into a per-thread summary.
+
+    Returns (total_events, {class: count}, {(pid, tid): stats},
+    {pid: process_name}). stats has an event count plus the set of
+    priorities observed for that thread. Tolerant of traceprinter
+    format details: pid/tid and priority are extracted by pattern
+    wherever they appear in a line; process names come from the
+    PROCESS:PROCCREATE_NAME events' continuation lines.
+    """
+    total = 0
+    classes = {}
+    threads = {}
+    names = {}
+    class_re = re.compile(r"CPU:\d+\s+([A-Z][A-Z ]*?)\s*:")
+    pid_re = re.compile(r"\bpid[=:\s]+(\d+)")
+    tid_re = re.compile(r"\btid[=:\s]+(\d+)")
+    prio_re = re.compile(r"\bprio(?:rity)?[=:\s]+(\d+)", re.IGNORECASE)
+    name_re = re.compile(r"^\s+name:(\S+)")
+    in_name_event = False
+    pending_pid = None
+    for line in lines:
+        if "PROCCREATE_NAME" in line:
+            in_name_event = True
+            pending_pid = None
+            continue
+        if in_name_event:
+            pm = pid_re.search(line)
+            if pm:
+                pending_pid = int(pm.group(1))
+            nm = name_re.search(line)
+            if nm and pending_pid is not None:
+                names[pending_pid] = nm.group(1)
+                in_name_event = False
+            if "CPU:" in line:
+                in_name_event = False
+            else:
+                continue
+        m = class_re.search(line)
+        if not m:
+            continue
+        total += 1
+        cls = m.group(1).strip()
+        classes[cls] = classes.get(cls, 0) + 1
+        pm, tm = pid_re.search(line), tid_re.search(line)
+        if pm and tm:
+            key = (int(pm.group(1)), int(tm.group(1)))
+            st = threads.setdefault(key, {"events": 0, "prios": set()})
+            st["events"] += 1
+            pr = prio_re.search(line)
+            if pr:
+                st["prios"].add(int(pr.group(1)))
+    return total, classes, threads, names
+
+
+def trace_summary(args, kev_path):
+    """Decode trace.kev with the SDP's traceprinter and summarize it.
+
+    Returns (rows_html, note): rows for the busiest threads, or an
+    explanatory note when decoding is impossible.
+    """
+    env = sdp_env(Path(args.sdp).expanduser())
+    tp = shutil.which("traceprinter", path=env.get("PATH", ""))
+    if not tp:
+        return "", "traceprinter not found in the SDP host tools"
+    txt_path = kev_path.with_suffix(".txt")
+    try:
+        with open(txt_path, "wb") as fh:
+            p = subprocess.run([tp, "-f", str(kev_path)], stdout=fh,
+                               stderr=subprocess.PIPE, env=env,
+                               timeout=300)
+    except subprocess.TimeoutExpired:
+        return "", "traceprinter did not finish within 300 s"
+    if p.returncode != 0:
+        err = p.stderr.decode(errors="replace").strip().splitlines()
+        return "", ("traceprinter failed: "
+                    + (err[-1] if err else f"rc={p.returncode}"))
+    with open(txt_path, errors="replace") as fh:
+        total, classes, threads, names = parse_trace_lines(fh)
+    if total == 0:
+        return "", "traceprinter decoded the file but no events matched"
+    top = sorted(threads.items(), key=lambda kv: -kv[1]["events"])[:12]
+
+    def proc_of(pid):
+        nm = names.get(pid)
+        return nm.rsplit("/", 1)[-1] if nm else "—"
+
+    rows = "\n".join(
+        f"<tr><td>{pid}:{tid}</td><td>{html.escape(proc_of(pid))}</td>"
+        f"<td>{', '.join(str(x) for x in sorted(st['prios'])) or '—'}</td>"
+        f"<td>{st['events']:,}</td>"
+        f"<td>{100.0 * st['events'] / total:.1f}%</td></tr>"
+        for (pid, tid), st in top)
+    note = (f"{total:,} events decoded from the kernel trace "
+            f"({kev_path.stat().st_size:,} bytes, captured with "
+            f"tracelogger while the workload ran). Event classes: "
+            + ", ".join(f"{k} {v:,}" for k, v in
+                        sorted(classes.items(), key=lambda kv: -kv[1]))
+            + ". Full decode: trace.txt beside this report.")
+    return rows, note
+
+
 def cmd_report(args):
     outdir = Path(args.out)
     serial_log = outdir / "serial.log"
@@ -406,6 +621,8 @@ def cmd_report(args):
 
     # Fold in the SSH test-runner results, if this boot produced any.
     ssh_html = ""
+    workload_html = ""
+    trace_html = ""
     ssh_file = outdir / "ssh-results.json"
     if ssh_file.is_file():
         sres = json.loads(ssh_file.read_text())
@@ -425,6 +642,78 @@ def cmd_report(args):
             for c in sres.get("checks", []) if c.get("output"))
         if blocks:
             ssh_html = f"<h2>SSH session output</h2>\n{blocks}\n"
+
+        # Flagship workload section (structured stats from the guest).
+        w = sres.get("workload") or {}
+        phases = [p for p in w.get("phases", []) if "avg_us" in p]
+        if phases:
+            wrows = "\n".join(
+                f"<tr><td>{p['msg_bytes']:,} B</td>"
+                f"<td>{p['iterations']:,}</td>"
+                f"<td>{p['min_us']:.1f}</td><td>{p['avg_us']:.1f}</td>"
+                f"<td>{p['p50_us']:.1f}</td><td>{p['p95_us']:.1f}</td>"
+                f"<td>{p['p99_us']:.1f}</td><td>{p['max_us']:.1f}</td></tr>"
+                for p in phases)
+            eff = w.get("server_effective_prio")
+            if eff == 21:
+                inherit = (" The server thread's base priority is 10 "
+                           "and the client's is 21; the server reported "
+                           "an effective priority of 21 while servicing "
+                           "messages — the kernel boosted it to the "
+                           "client's priority (priority inheritance), "
+                           "exactly as QNX message passing is designed "
+                           "to do.")
+            elif eff is not None:
+                inherit = (f" The server reported an effective "
+                           f"priority of {eff} while servicing "
+                           f"messages (its base priority is 10, the "
+                           f"client's is 21).")
+            else:
+                inherit = ""
+            workload_html = f"""
+<h2>Flagship workload — native message passing</h2>
+<p><code>payload/msgpass.c</code>, cross-compiled with qcc and run on
+the target over SSH: a server thread owns a channel
+(<code>ChannelCreate</code>) and answers requests
+(<code>MsgReceive</code>/<code>MsgReply</code>); a client thread times
+synchronous <code>MsgSend</code> round trips with
+<code>ClockCycles()</code>. Every reply carries a checksum the client
+verifies — {w.get('total_messages', 0):,} messages,
+{w.get('total_errors', 0)} errors.{inherit}</p>
+<table>
+  <tr><th>Message size</th><th>Round trips</th><th>Min µs</th>
+      <th>Avg µs</th><th>p50 µs</th><th>p95 µs</th><th>p99 µs</th>
+      <th>Max µs</th></tr>
+{wrows}
+</table>
+<p class="meta">Latencies are guest-side measurements under QEMU TCG
+emulation; on real hardware or KVM they drop sharply. The shape —
+small messages, tight distribution — is the point.</p>
+"""
+
+        # Kernel trace section (tracelogger capture from the same run).
+        tr = sres.get("trace") or {}
+        kev = outdir / "trace.kev"
+        if tr.get("captured") and kev.is_file():
+            trows, tnote = trace_summary(args, kev)
+            if trows:
+                trace_html = f"""
+<h2>Kernel trace — busiest threads</h2>
+<p>{html.escape(tnote)}</p>
+<table>
+  <tr><th>Thread (pid:tid)</th><th>Process</th>
+      <th>Priorities seen</th><th>Events</th><th>Share</th></tr>
+{trows}
+</table>
+"""
+            else:
+                trace_html = (f"\n<h2>Kernel trace</h2>\n"
+                              f"<p>{html.escape(tnote)}</p>\n")
+        elif tr:
+            trace_html = (f"\n<h2>Kernel trace</h2>\n"
+                          f"<p>Not captured in this run: "
+                          f"{html.escape(tr.get('error', 'unknown'))}."
+                          f"</p>\n")
 
     boot_ok = (STARTUP_TOKEN in text) and bool(version)
     overall = "PASS" if boot_ok and all(
@@ -479,6 +768,8 @@ def cmd_report(args):
 {rows}
 </table>
 
+{workload_html}
+{trace_html}
 {ssh_html}
 <h2>Serial boot log</h2>
 <pre>{html.escape(text)}</pre>
@@ -495,7 +786,13 @@ def cmd_report(args):
 def main():
     p = argparse.ArgumentParser(
         prog="qnx-forge",
-        description="One-command QEMU lab for QNX 8.0: check, build, boot, report.")
+        description="One-command QEMU lab for QNX 8.0: check the SDP, "
+                    "build a target image, boot it in QEMU, test it over "
+                    "SSH (native message-passing workload + kernel "
+                    "trace), and write an HTML health report.",
+        epilog="Example: ./qnx-forge run --rebuild   # full pipeline, "
+               "fresh image. Outputs land in out/: report.html, "
+               "serial.log, ssh-results.json, trace.kev.")
     p.add_argument("command", nargs="?", default="run",
                    choices=["run", "check", "build", "boot", "report"],
                    help="pipeline step (default: run = check+build+boot+report)")
