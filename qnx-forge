@@ -182,10 +182,131 @@ def analyze_log(text):
     else:
         add("sshd started", "WARN", "no sshd line in log")
     if has(r"no valid interfaces found"):
-        add("Guest networking", "WARN",
-            "no virtio-net device attached in this boot profile (phase 1)")
+        add("Guest networking", "FAIL",
+            "vtnet0 not found in guest — no network device attached")
+    elif has(r"Starting Networking"):
+        add("Guest networking", "PASS",
+            "io-sock + vtnet0 attached (QEMU user networking); "
+            "address proof in the SSH checks")
     version = m.group(1).strip() if m else None
     return version, checks
+
+
+# ---------------------------------------------------------- ssh tests ----
+SSH_PRIVKEY = Path.home() / ".ssh" / "id_ed25519"
+
+
+def pick_cpu(args):
+    """Choose the QEMU CPU model.
+
+    Under KVM the guest runs on the real CPU and "max" is right. Under TCG
+    emulation the choice is constrained by two measured facts about this
+    QNX 8.0 image (QEMU 8.2.2):
+      * qemu64 / Nehalem / SandyBridge do not boot the kernel at all;
+      * Haswell and newer (incl. "max") boot, but the stock sshd then
+        segfaults during startup: OpenSSL 3.0's AVX2-era optimized code
+        paths fault under TCG (the same sshd passes `sshd -t` with
+        OPENSSL_ia32cap=0, and ssh-keygen works throughout).
+    IvyBridge is the newest model that both boots the kernel and keeps
+    sshd alive, so it is the TCG default.
+    """
+    if args.cpu:
+        return args.cpu
+    return "max" if Path("/dev/kvm").exists() else "IvyBridge"
+
+
+def ssh_base_cmd(port):
+    return ["ssh", "-p", str(port), "-i", str(SSH_PRIVKEY),
+            "-o", "StrictHostKeyChecking=no",
+            "-o", "UserKnownHostsFile=/dev/null",
+            "-o", "LogLevel=ERROR",
+            "-o", "BatchMode=yes",
+            "-o", "ConnectTimeout=8",
+            "root@127.0.0.1"]
+
+
+def run_remote(port, remote, timeout=30, data=None):
+    """Run one command on the guest over SSH; return (rc, stdout, stderr)."""
+    try:
+        p = subprocess.run(ssh_base_cmd(port) + [remote], input=data,
+                           capture_output=True, timeout=timeout)
+        return (p.returncode, p.stdout.decode(errors="replace"),
+                p.stderr.decode(errors="replace"))
+    except subprocess.TimeoutExpired:
+        return None, "", "timeout"
+
+
+def build_payload(args, env):
+    """Cross-compile the test payload with qcc; return (binary, error)."""
+    src = PROJECT_DIR / "payload" / "hello_qnx.c"
+    outdir = Path(args.workdir) / "payload"
+    outdir.mkdir(parents=True, exist_ok=True)
+    binary = outdir / "hello_qnx"
+    qcc = shutil.which("qcc", path=env.get("PATH", ""))
+    if not qcc:
+        return None, "qcc not found in SDP environment"
+    p = subprocess.run([qcc, "-Vgcc_ntox86_64", "-O2",
+                        "-o", str(binary), str(src)],
+                       capture_output=True, text=True, env=env)
+    if p.returncode != 0:
+        return None, (p.stdout + p.stderr).strip()[-400:]
+    return binary, ""
+
+
+def run_ssh_tests(args):
+    """Keep the VM up, wait for sshd, and run in-guest checks over SSH."""
+    port = args.ssh_port
+    results = {"port": port, "login_ok": False, "checks": []}
+
+    def add(name, ok, detail="", output=""):
+        results["checks"].append({
+            "name": name, "status": "PASS" if ok else "FAIL",
+            "detail": detail, "output": output.strip()[:800]})
+        log(f"SSH {'PASS' if ok else 'FAIL'}  {name}  {detail}")
+
+    log(f"waiting for sshd on 127.0.0.1:{port} "
+        f"(timeout {args.ssh_timeout}s)")
+    deadline = time.time() + args.ssh_timeout
+    while time.time() < deadline:
+        rc, _, _ = run_remote(port, "true", timeout=15)
+        if rc == 0:
+            results["login_ok"] = True
+            break
+        time.sleep(5)
+    if not results["login_ok"]:
+        add("SSH login (root, key auth)", False,
+            f"sshd did not answer on port {port} within "
+            f"{args.ssh_timeout}s")
+        return results
+    add("SSH login (root, key auth)", True, f"127.0.0.1:{port} via hostfwd")
+
+    rc, out, _ = run_remote(port, "uname -a")
+    add("SSH remote: uname -a", rc == 0 and "QNX" in out, "", out)
+
+    rc, out, _ = run_remote(port, "ifconfig vtnet0")
+    m = re.search(r"inet\s+(\d+\.\d+\.\d+\.\d+)", out)
+    add("Guest interface vtnet0 has an address (DHCP)",
+        rc == 0 and m is not None, m.group(1) if m else "", out)
+
+    rc, out, _ = run_remote(port, "pidin | head -8")
+    add("SSH remote: pidin", rc == 0 and bool(out.strip()), "", out)
+
+    env = sdp_env(Path(args.sdp).expanduser())
+    binary, perr = build_payload(args, env)
+    if binary is None:
+        add("QNX-native payload (qcc cross-compile)", False, perr)
+    else:
+        rc, _, err = run_remote(
+            port, "cat > /tmp/hello_qnx && chmod 755 /tmp/hello_qnx",
+            timeout=60, data=binary.read_bytes())
+        if rc != 0:
+            add("QNX-native payload (qcc cross-compile)", False,
+                f"transfer to guest failed: {err.strip()[:200]}")
+        else:
+            rc, out, _ = run_remote(port, "/tmp/hello_qnx")
+            add("QNX-native payload runs on target",
+                rc == 0 and "QNX_FORGE_PAYLOAD_OK" in out, "", out)
+    return results
 
 
 def cmd_boot(args):
@@ -198,16 +319,22 @@ def cmd_boot(args):
     serial_log = outdir / "serial.log"
     if serial_log.exists():
         serial_log.unlink()
+    ssh_results_file = outdir / "ssh-results.json"
+    if ssh_results_file.exists():
+        ssh_results_file.unlink()
 
+    cpu = pick_cpu(args)
     qemu_cmd = [
         "qemu-system-x86_64",
-        "-smp", "2", "-cpu", "max", "-m", "1G",
+        "-smp", "2", "-cpu", cpu, "-m", "1G",
         "-drive", f"file={disk},if=ide,id=drv0",
         "-kernel", str(ifs),
         "-serial", f"file:{serial_log}",
         "-display", "none", "-monitor", "none",
         "-object", "rng-random,filename=/dev/urandom,id=rng0",
         "-device", "virtio-rng-pci,rng=rng0",
+        "-netdev", f"user,id=net0,hostfwd=tcp::{args.ssh_port}-:22",
+        "-device", "virtio-net-pci,netdev=net0",
     ]
     log("booting QNX 8.0 in QEMU (headless, TCG — be patient)")
     log("  " + " ".join(qemu_cmd))
@@ -215,6 +342,7 @@ def cmd_boot(args):
     proc = subprocess.Popen(qemu_cmd, stdout=subprocess.DEVNULL,
                             stderr=subprocess.DEVNULL)
     banner_at = None
+    ssh_results = None
     try:
         while time.time() - t0 < args.boot_timeout:
             if proc.poll() is not None:
@@ -225,6 +353,9 @@ def cmd_boot(args):
                     banner_at = time.time() - t0
                     break
             time.sleep(2)
+        if banner_at is not None and args.ssh_test:
+            ssh_results = run_ssh_tests(args)
+            ssh_results_file.write_text(json.dumps(ssh_results, indent=2))
     finally:
         if proc.poll() is None:
             proc.send_signal(signal.SIGTERM)
@@ -245,9 +376,18 @@ def cmd_boot(args):
         "booted_at": datetime.now(timezone.utc).isoformat(),
         "serial_log": str(serial_log),
         "qemu_cmd": " ".join(qemu_cmd),
+        "qemu_cpu": cpu,
+        "ssh_test": bool(args.ssh_test),
+        "ssh_login_ok": bool(ssh_results and ssh_results.get("login_ok")),
     }
     (outdir / "boot-meta.json").write_text(json.dumps(meta, indent=2))
     log(f"BOOT SUCCESS in {banner_at:.0f}s — banner: {version}")
+    if args.ssh_test:
+        if ssh_results and ssh_results.get("login_ok"):
+            log("SSH test-runner: login OK, checks recorded in "
+                "ssh-results.json")
+        else:
+            log("SSH test-runner: sshd did not answer (see report)")
     return 0
 
 
@@ -263,6 +403,29 @@ def cmd_report(args):
     meta_file = outdir / "boot-meta.json"
     if meta_file.is_file():
         meta = json.loads(meta_file.read_text())
+
+    # Fold in the SSH test-runner results, if this boot produced any.
+    ssh_html = ""
+    ssh_file = outdir / "ssh-results.json"
+    if ssh_file.is_file():
+        sres = json.loads(ssh_file.read_text())
+        if sres.get("login_ok"):
+            for c in checks:
+                if c["name"] == "sshd started":
+                    c["status"] = "PASS"
+                    c["detail"] = ("sshd up — SSH login verified "
+                                   "(see SSH checks below)")
+        for c in sres.get("checks", []):
+            checks.append({"name": "SSH: " + c["name"],
+                           "status": c["status"],
+                           "detail": c.get("detail", "")})
+        blocks = "\n".join(
+            f"<h3>{html.escape(c['name'])}</h3>\n"
+            f"<pre>{html.escape(c.get('output', '') or '(no output)')}</pre>"
+            for c in sres.get("checks", []) if c.get("output"))
+        if blocks:
+            ssh_html = f"<h2>SSH session output</h2>\n{blocks}\n"
+
     boot_ok = (STARTUP_TOKEN in text) and bool(version)
     overall = "PASS" if boot_ok and all(
         c["status"] != "FAIL" for c in checks) else (
@@ -307,6 +470,7 @@ def cmd_report(args):
   <tr><th>Boot time to banner</th>
       <td>{meta.get('boot_seconds', 'n/a')} s (QEMU TCG emulation, no KVM)</td></tr>
   <tr><th>Target</th><td>QNX 8.0 x86_64, QEMU (IFS loaded directly via -kernel)</td></tr>
+  <tr><th>QEMU CPU model</th><td>{html.escape(str(meta.get('qemu_cpu', 'n/a')))}</td></tr>
 </table>
 
 <h2>Checks</h2>
@@ -315,6 +479,7 @@ def cmd_report(args):
 {rows}
 </table>
 
+{ssh_html}
 <h2>Serial boot log</h2>
 <pre>{html.escape(text)}</pre>
 </body>
@@ -345,6 +510,21 @@ def main():
     p.add_argument("--boot-timeout", type=int, default=900,
                    help="seconds to wait for the boot banner (default: 900; "
                         "TCG emulation is slow)")
+    p.add_argument("--ssh-test", dest="ssh_test", action="store_true",
+                   default=True,
+                   help="after boot, keep the VM up and run in-guest "
+                        "checks over SSH (default)")
+    p.add_argument("--no-ssh-test", dest="ssh_test", action="store_false",
+                   help="skip the SSH test-runner; stop at the boot banner")
+    p.add_argument("--ssh-port", type=int, default=2222,
+                   help="host port forwarded to the guest's sshd "
+                        "(default: 2222)")
+    p.add_argument("--ssh-timeout", type=int, default=300,
+                   help="seconds to wait for sshd to answer "
+                        "(default: 300)")
+    p.add_argument("--cpu", default=None,
+                   help="QEMU CPU model (default: 'max' with KVM, "
+                        "'IvyBridge' under TCG — see pick_cpu())")
     args = p.parse_args()
 
     if args.command == "check":

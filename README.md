@@ -28,11 +28,15 @@ pass/fail table of startup checks — plus the full serial boot log.
    (`-kernel`), with the serial console captured to a log file. No display,
    no manual interaction.
 4. **Verify** — watches the serial log until QNX reports `Startup complete`
-   and prints its login banner (e.g. `QNX noname 8.0.0 ... x86pc x86_64`),
-   then shuts the VM down cleanly.
-5. **Report** — writes `out/report.html` with the overall result, the
-   captured banner, boot time, per-service startup checks (logger, PCI,
-   filesystems, sshd, networking) and the complete serial log.
+   and prints its login banner (e.g. `QNX noname 8.0.0 ... x86pc x86_64`).
+5. **Test over SSH** — with the VM still up, QNX Forge logs in to the guest
+   over SSH (QEMU user networking + a host-forwarded port, key auth as
+   root), checks the guest's network interface, runs `uname`/`pidin`, then
+   cross-compiles a small QNX-native test payload with `qcc`, copies it to
+   the target and runs it there. (`--no-ssh-test` stops at the banner.)
+6. **Report** — writes `out/report.html` with the overall result, the
+   captured banner, boot time, per-service startup checks, the SSH check
+   results with their captured output, and the complete serial log.
 
 ## Requirements
 
@@ -43,9 +47,12 @@ pass/fail table of startup checks — plus the full serial boot log.
 - Python 3 (standard library only — nothing to pip install)
 - An SSH keypair at `~/.ssh/id_ed25519.pub` (baked into the guest image by
   `mkqnximage` for later SSH access)
-- KVM is used automatically when available; without it QEMU falls back to
-  TCG emulation and boots take minutes instead of seconds. QNX Forge is
-  patient either way (default boot timeout: 900 s).
+- KVM is used automatically when available. Without it QEMU falls back to
+  TCG emulation; QNX Forge then defaults to the `IvyBridge` CPU model,
+  because on emulated CPUs the stock image's sshd (OpenSSH 10.4 /
+  OpenSSL 3.0) segfaults at startup on Haswell-and-newer feature sets,
+  while older models (qemu64/Nehalem/SandyBridge) do not boot this kernel
+  at all. Override with `--cpu` if your host differs.
 
 ## Usage
 
@@ -60,7 +67,8 @@ pass/fail table of startup checks — plus the full serial boot log.
 ```
 
 Outputs land in `out/` by default: `serial.log` (raw target console),
-`boot-meta.json` (machine-readable boot facts), and `report.html`.
+`boot-meta.json` (machine-readable boot facts), `ssh-results.json`
+(SSH test-runner results), and `report.html`.
 
 ## Why Python?
 
@@ -81,11 +89,9 @@ itself — run it and inspect `out/`.
 
 ## Roadmap
 
-- In-guest smoke tests over SSH (run your cross-compiled binaries on the
-  target and fold their results into the report)
-- Guest networking in the default boot profile
 - Kernel trace capture rendered as a thread/priority table in the report
-- A QNX-native message-passing workload as the flagship test payload
+- A QNX-native message-passing workload (MsgSend/MsgReceive + priorities)
+  as the flagship test payload, beyond the current uname/pidin smoke checks
 
 ## Licence
 
