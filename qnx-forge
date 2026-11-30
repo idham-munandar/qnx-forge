@@ -1,0 +1,372 @@
+#!/usr/bin/env python3
+"""QNX Forge — one-command QEMU lab for QNX 8.0.
+
+Pipeline: check the SDP/toolchain environment -> build (or reuse) a QNX 8.0
+x86_64 target image with mkqnximage -> boot it headlessly in QEMU with serial
+log capture -> wait for the "Startup complete" / login banner -> emit an HTML
+health report.
+
+Stdlib only. See README.md for usage.
+"""
+
+import argparse
+import html
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+
+PROJECT_DIR = Path(__file__).resolve().parent
+DEFAULT_SDP = Path.home() / "qnx800"
+BANNER_RE = re.compile(r"(QNX\s+\S+\s+8\.0\.0[^\n]*)")
+STARTUP_TOKEN = "Startup complete"
+
+
+def log(msg):
+    print(f"[qnx-forge] {msg}", flush=True)
+
+
+def fail(msg):
+    print(f"[qnx-forge] ERROR: {msg}", file=sys.stderr, flush=True)
+    sys.exit(1)
+
+
+def find_mkqnximage(sdp, env):
+    """mkqnximage ships in <sdp>/host/common/bin (a sibling of QNX_HOST)."""
+    candidates = [
+        sdp / "host" / "common" / "bin" / "mkqnximage",
+        Path(env.get("QNX_HOST", "")) / ".." / "common" / "bin" / "mkqnximage",
+    ]
+    for c in candidates:
+        if c.is_file():
+            return c.resolve()
+    return candidates[0]
+
+
+def sdp_env(sdp):
+    """Return an env dict with the QNX SDP environment sourced."""
+    env_file = sdp / "qnxsdp-env.sh"
+    if not env_file.is_file():
+        fail(f"SDP environment script not found: {env_file}")
+    out = subprocess.run(
+        ["bash", "-c", f'source "{env_file}" >/dev/null 2>&1; env -0'],
+        capture_output=True, check=True,
+    ).stdout.decode()
+    env = {}
+    for item in out.split("\0"):
+        if "=" in item:
+            k, v = item.split("=", 1)
+            env[k] = v
+    return env
+
+
+# ---------------------------------------------------------------- check ----
+def cmd_check(args):
+    sdp = Path(args.sdp).expanduser()
+    checks = []
+
+    def add(name, ok, detail=""):
+        checks.append({"name": name, "ok": bool(ok), "detail": detail})
+        log(f"{'PASS' if ok else 'FAIL'}  {name}  {detail}")
+
+    add("SDP directory", sdp.is_dir(), str(sdp))
+    add("SDP env script", (sdp / "qnxsdp-env.sh").is_file())
+    if not (sdp / "qnxsdp-env.sh").is_file():
+        return 1
+    env = sdp_env(sdp)
+    qnx_host = env.get("QNX_HOST", "")
+    qnx_target = env.get("QNX_TARGET", "")
+    add("QNX_HOST set", bool(qnx_host), qnx_host)
+    add("QNX_TARGET set", bool(qnx_target), qnx_target)
+
+    qcc = shutil.which("qcc", path=env.get("PATH", ""))
+    add("qcc on PATH", bool(qcc), qcc or "")
+    if qcc:
+        ver = subprocess.run([qcc, "-V"], capture_output=True, text=True,
+                             env=env).stderr + \
+              subprocess.run([qcc, "-V"], capture_output=True, text=True,
+                             env=env).stdout
+        m = re.search(r"(\d+\.\d+\.\d+),gcc_ntox86_64", ver)
+        add("qcc x86_64 target (gcc)", bool(m), m.group(1) if m else "?")
+
+    mkq = find_mkqnximage(sdp, env)
+    add("mkqnximage present", mkq.is_file(), str(mkq))
+
+    qemu = shutil.which("qemu-system-x86_64")
+    add("qemu-system-x86_64", bool(qemu), qemu or "")
+    if qemu:
+        v = subprocess.run([qemu, "--version"], capture_output=True,
+                           text=True).stdout.splitlines()[0]
+        add("QEMU version", True, v)
+    add("/dev/kvm (absent = TCG emulation, slower boots)",
+        True, "present" if Path("/dev/kvm").exists() else "absent (TCG)")
+
+    key = Path.home() / ".ssh" / "id_ed25519.pub"
+    add("SSH public key for guest", key.is_file(), str(key))
+
+    ok = all(c["ok"] for c in checks)
+    log("environment check: " + ("ALL PASS" if ok else "FAILURES PRESENT"))
+    return 0 if ok else 1
+
+
+# ---------------------------------------------------------------- build ----
+def image_paths(workdir):
+    out = workdir / "output"
+    return out / "ifs.bin", out / "disk-qemu.vmdk"
+
+
+def cmd_build(args):
+    sdp = Path(args.sdp).expanduser()
+    workdir = Path(args.workdir)
+    workdir.mkdir(parents=True, exist_ok=True)
+    ifs, disk = image_paths(workdir)
+    if ifs.is_file() and disk.is_file() and not args.rebuild:
+        log(f"reusing existing image: {ifs} + {disk} (use --rebuild to redo)")
+        return 0
+    env = sdp_env(sdp)
+    mkq = str(find_mkqnximage(sdp, env))
+    key = str(Path.home() / ".ssh" / "id_ed25519.pub")
+    cmd = [mkq, "--type=qemu", "--arch=x86_64", f"--ssh-ident={key}",
+           "--noprompt"]
+    if args.rebuild:
+        cmd.append("--clean")
+    log("building target image with mkqnximage (this can take a few minutes)")
+    log("  " + " ".join(cmd))
+    t0 = time.time()
+    proc = subprocess.run(cmd, cwd=workdir, env=env,
+                          capture_output=True, text=True)
+    (workdir / "mkqnximage.log").write_text(proc.stdout + proc.stderr)
+    if proc.returncode != 0:
+        tail = "\n".join((proc.stdout + proc.stderr).splitlines()[-15:])
+        fail(f"mkqnximage failed (rc={proc.returncode}); see "
+             f"{workdir}/mkqnximage.log\n{tail}")
+    if not (ifs.is_file() and disk.is_file()):
+        fail(f"mkqnximage finished but image files missing under {workdir}/output")
+    log(f"image built in {time.time() - t0:.0f}s: {ifs} ({ifs.stat().st_size} bytes)")
+    return 0
+
+
+# ----------------------------------------------------------------- boot ----
+def analyze_log(text):
+    """Extract boot facts + checks from the serial log text."""
+    checks = []
+
+    def has(pat):
+        return re.search(pat, text) is not None
+
+    def add(name, status, detail=""):
+        checks.append({"name": name, "status": status, "detail": detail})
+
+    add("Kernel logger (slogger2) started",
+        "PASS" if has(r"Starting slogger2") else "FAIL")
+    add("PCI services started",
+        "PASS" if has(r"Starting PCI Services") else "FAIL")
+    add("Filesystems mounted",
+        "PASS" if has(r"Mounting file systems") else "FAIL")
+    add("Startup complete",
+        "PASS" if STARTUP_TOKEN in text else "FAIL")
+    m = BANNER_RE.search(text)
+    add("QNX 8.0.0 login banner reached",
+        "PASS" if m else "FAIL", m.group(1).strip() if m else "")
+    if has(r"Starting sshd"):
+        crashed = has(r"Starting sshd\s*\nMemory fault")
+        add("sshd started", "WARN" if crashed else "PASS",
+            "sshd crashed at startup (known issue, tracked in PROGRESS.md)"
+            if crashed else "")
+    else:
+        add("sshd started", "WARN", "no sshd line in log")
+    if has(r"no valid interfaces found"):
+        add("Guest networking", "WARN",
+            "no virtio-net device attached in this boot profile (phase 1)")
+    version = m.group(1).strip() if m else None
+    return version, checks
+
+
+def cmd_boot(args):
+    workdir = Path(args.workdir)
+    ifs, disk = image_paths(workdir)
+    if not (ifs.is_file() and disk.is_file()):
+        fail("target image not found — run `qnx-forge build` first")
+    outdir = Path(args.out)
+    outdir.mkdir(parents=True, exist_ok=True)
+    serial_log = outdir / "serial.log"
+    if serial_log.exists():
+        serial_log.unlink()
+
+    qemu_cmd = [
+        "qemu-system-x86_64",
+        "-smp", "2", "-cpu", "max", "-m", "1G",
+        "-drive", f"file={disk},if=ide,id=drv0",
+        "-kernel", str(ifs),
+        "-serial", f"file:{serial_log}",
+        "-display", "none", "-monitor", "none",
+        "-object", "rng-random,filename=/dev/urandom,id=rng0",
+        "-device", "virtio-rng-pci,rng=rng0",
+    ]
+    log("booting QNX 8.0 in QEMU (headless, TCG — be patient)")
+    log("  " + " ".join(qemu_cmd))
+    t0 = time.time()
+    proc = subprocess.Popen(qemu_cmd, stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL)
+    banner_at = None
+    try:
+        while time.time() - t0 < args.boot_timeout:
+            if proc.poll() is not None:
+                fail(f"QEMU exited early (rc={proc.returncode})")
+            if serial_log.is_file():
+                text = serial_log.read_text(errors="replace")
+                if STARTUP_TOKEN in text and BANNER_RE.search(text):
+                    banner_at = time.time() - t0
+                    break
+            time.sleep(2)
+    finally:
+        if proc.poll() is None:
+            proc.send_signal(signal.SIGTERM)
+            try:
+                proc.wait(timeout=15)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=10)
+    if banner_at is None:
+        fail(f"boot banner not seen within {args.boot_timeout}s; "
+             f"serial log kept at {serial_log}")
+    text = serial_log.read_text(errors="replace")
+    version, _ = analyze_log(text)
+    meta = {
+        "boot_success": True,
+        "qnx_banner": version,
+        "boot_seconds": round(banner_at, 1),
+        "booted_at": datetime.now(timezone.utc).isoformat(),
+        "serial_log": str(serial_log),
+        "qemu_cmd": " ".join(qemu_cmd),
+    }
+    (outdir / "boot-meta.json").write_text(json.dumps(meta, indent=2))
+    log(f"BOOT SUCCESS in {banner_at:.0f}s — banner: {version}")
+    return 0
+
+
+# --------------------------------------------------------------- report ----
+def cmd_report(args):
+    outdir = Path(args.out)
+    serial_log = outdir / "serial.log"
+    if not serial_log.is_file():
+        fail(f"no serial log at {serial_log} — run `qnx-forge boot` first")
+    text = serial_log.read_text(errors="replace")
+    version, checks = analyze_log(text)
+    meta = {}
+    meta_file = outdir / "boot-meta.json"
+    if meta_file.is_file():
+        meta = json.loads(meta_file.read_text())
+    boot_ok = (STARTUP_TOKEN in text) and bool(version)
+    overall = "PASS" if boot_ok and all(
+        c["status"] != "FAIL" for c in checks) else (
+        "PASS (with warnings)" if boot_ok else "FAIL")
+
+    rows = "\n".join(
+        f'<tr><td>{html.escape(c["name"])}</td>'
+        f'<td class="st-{c["status"].lower()}">{c["status"]}</td>'
+        f'<td>{html.escape(c["detail"])}</td></tr>' for c in checks)
+    doc = f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>QNX Forge — Target Health Report</title>
+<style>
+  body {{ font-family: system-ui, sans-serif; margin: 2rem auto; max-width: 860px;
+         padding: 0 1rem; color: #1a1a1a; }}
+  h1 {{ font-size: 1.5rem; }} h2 {{ font-size: 1.1rem; margin-top: 2rem; }}
+  .badge {{ display: inline-block; padding: .2rem .7rem; border-radius: 1rem;
+            font-weight: 700; color: #fff; }}
+  .pass {{ background: #1a7f37; }} .fail {{ background: #b42318; }}
+  table {{ border-collapse: collapse; width: 100%; }}
+  td, th {{ border: 1px solid #ccc; padding: .4rem .6rem; text-align: left; }}
+  .st-pass {{ color: #1a7f37; font-weight: 700; }}
+  .st-fail {{ color: #b42318; font-weight: 700; }}
+  .st-warn {{ color: #b54708; font-weight: 700; }}
+  pre {{ background: #0d1117; color: #d6deeb; padding: 1rem; overflow-x: auto;
+         font-size: .78rem; max-height: 480px; overflow-y: auto; }}
+  .meta {{ color: #555; }}
+</style>
+</head>
+<body>
+<h1>QNX Forge — Target Health Report</h1>
+<p>Overall result:
+  <span class="badge {'pass' if boot_ok else 'fail'}">{html.escape(overall)}</span></p>
+<p class="meta">Generated {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M UTC')}
+  by QNX Forge.</p>
+
+<h2>Target</h2>
+<table>
+  <tr><th>QNX banner</th><td>{html.escape(version or 'not detected')}</td></tr>
+  <tr><th>Boot time to banner</th>
+      <td>{meta.get('boot_seconds', 'n/a')} s (QEMU TCG emulation, no KVM)</td></tr>
+  <tr><th>Target</th><td>QNX 8.0 x86_64, QEMU (IFS loaded directly via -kernel)</td></tr>
+</table>
+
+<h2>Checks</h2>
+<table>
+  <tr><th>Check</th><th>Status</th><th>Detail</th></tr>
+{rows}
+</table>
+
+<h2>Serial boot log</h2>
+<pre>{html.escape(text)}</pre>
+</body>
+</html>
+"""
+    report = outdir / "report.html"
+    report.write_text(doc)
+    log(f"health report written: {report} (overall: {overall})")
+    return 0 if boot_ok else 1
+
+
+# ------------------------------------------------------------------ main ---
+def main():
+    p = argparse.ArgumentParser(
+        prog="qnx-forge",
+        description="One-command QEMU lab for QNX 8.0: check, build, boot, report.")
+    p.add_argument("command", nargs="?", default="run",
+                   choices=["run", "check", "build", "boot", "report"],
+                   help="pipeline step (default: run = check+build+boot+report)")
+    p.add_argument("--sdp", default=str(DEFAULT_SDP),
+                   help=f"QNX SDP install path (default: {DEFAULT_SDP})")
+    p.add_argument("--workdir", default=str(PROJECT_DIR / "work" / "image"),
+                   help="mkqnximage working directory")
+    p.add_argument("--out", default=str(PROJECT_DIR / "out"),
+                   help="output folder for serial log + HTML report")
+    p.add_argument("--rebuild", action="store_true",
+                   help="rebuild the target image even if one exists")
+    p.add_argument("--boot-timeout", type=int, default=900,
+                   help="seconds to wait for the boot banner (default: 900; "
+                        "TCG emulation is slow)")
+    args = p.parse_args()
+
+    if args.command == "check":
+        return cmd_check(args)
+    if args.command == "build":
+        return cmd_build(args)
+    if args.command == "boot":
+        return cmd_boot(args)
+    if args.command == "report":
+        return cmd_report(args)
+    # run: full pipeline
+    rc = cmd_check(args)
+    if rc != 0:
+        return rc
+    rc = cmd_build(args)
+    if rc != 0:
+        return rc
+    rc = cmd_boot(args)
+    if rc != 0:
+        return rc
+    return cmd_report(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
