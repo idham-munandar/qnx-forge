@@ -1,6 +1,40 @@
 # QNX Forge — Progress
 
-Last updated: 30 Nov 2026 (phase 3 completed the same evening as phases 1–2).
+Last updated: 8 Dec 2026 (codelab milestone done; phases 1–3 completed 30 Nov).
+
+## Codelab milestone — DONE 8 Dec 2026 (Best Codelab lane, $3,500)
+
+- **CODELAB.md written** (485 lines, English): "From Zero to a Tested
+  QNX 8.0 Target — No Hardware Required". Seven steps with a
+  checkpoint each: environment check → mkqnximage build → QEMU boot +
+  serial console (incl. the sshd/OpenSSL/TCG CPU-model
+  troubleshooting box) → SSH login → native message-passing payload
+  with priority inheritance → kernel trace capture/decode → health
+  report. Distinct from the competitor's WSL2/kernel-trace tutorial:
+  the spine is the tooling workflow, trace is step 6 of 7. Linked
+  from README Roadmap. Authored during the submission period
+  (8 Dec), as the bonus requires.
+- **Fresh proof run 8 Dec 2026 (~12:02 WIB)**: QEMU had vanished from
+  the VM (system packages are ephemeral across VM replacement) and
+  was restored (8.2.2) before the run. Full `./qnx-forge run` exited
+  0, report overall **PASS**, boot-to-banner 8.0 s, banner
+  `QNX noname 8.0.0 2026/10/30-09:10:05EDT x86pc x86_64`, 6/6 SSH
+  checks PASS, workload 1,900 messages 0 errors (64 B avg 51.3 µs,
+  1 KiB avg 42.5 µs this run — TCG jitter vs the README table),
+  server effective prio 21, kernel trace 1,231,573 bytes captured.
+- **Independent QA cold-read** of the codelab against code/repo:
+  technical core PASS (commands, flags, numbers, paths all traced to
+  PROGRESS/README/artifacts); beginner-executability fixes applied
+  same day (Haswell repro needs `--no-ssh-test` or it hangs 300 s,
+  workload checkpoint wording, priority-30 exercise labels, manual
+  SSH command + host-key options, exact mkqnximage/tracelogger
+  flags, report has 13 PASS rows but no "13 of 13" badge, keypair
+  both-halves prerequisite, SDP install pointer, aarch64/hardware
+  transfer wording).
+- **Remaining for publish (12 Dec)**: insert the real clone URL in
+  CODELAB.md Step 0 once the public repo exists (placeholder until
+  push), then the codelab URL for the Devpost bonus field is the
+  repo's CODELAB.md page (or GitHub Pages if preferred).
 
 ## Phase 3 — DONE and verified end-to-end (flagship workload + kernel trace + polish)
 
@@ -128,15 +162,11 @@ Last updated: 30 Nov 2026 (phase 3 completed the same evening as phases 1–2).
 
 - Screenshots for the README (to be captured during the 11 Dec video
   session from the same run).
-- Codelab (separate deliverable, planned 8 Dec) and demo video
-  (11 Dec, script ready in DEMO-SCRIPT.md).
+- Demo video (11 Dec, script ready in DEMO-SCRIPT.md).
 
 ## Next steps (submission path)
 
-1. **8 Dec** — write the companion codelab (Best Codelab lane,
-   $3,500): teach the zero-to-tested-target workflow end to end; it
-   must not collide with the existing competitor's WSL2/kernel-trace
-   tutorial — ours is the tooling workflow.
+1. ~~**8 Dec** — codelab~~ DONE (see above).
 2. **11 Dec** — record the demo video from DEMO-SCRIPT.md (<3 min,
    public YouTube, no copyrighted music).
 3. **12 Dec** — final repo pass: push the fresh public repo (MIT

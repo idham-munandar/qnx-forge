@@ -204,7 +204,11 @@ report and the trace — run it and inspect `out/`.
 
 ## Roadmap
 
-- A companion codelab that teaches this workflow step by step
+- ~~A companion codelab that teaches this workflow step by step~~ —
+  done: see [CODELAB.md](CODELAB.md), *"From Zero to a Tested QNX 8.0
+  Target — No Hardware Required"* (environment check → image build →
+  QEMU boot → SSH → native message passing → kernel trace → health
+  report, with checkpoints and the sshd/TCG troubleshooting guide).
 - aarch64 target support (the SDP and `mkqnximage` already speak it)
 - Optional PDF export of the health report for CI artifacts
 
