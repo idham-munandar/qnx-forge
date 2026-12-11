@@ -1,6 +1,6 @@
 # QNX Forge — Progress
 
-Last updated: 8 Dec 2026 (codelab milestone done; phases 1–3 completed 30 Nov).
+Last updated: 11 Dec 2026 (demo video done; codelab milestone 8 Dec; phases 1–3 completed 30 Nov).
 
 ## Codelab milestone — DONE 8 Dec 2026 (Best Codelab lane, $3,500)
 
@@ -160,15 +160,23 @@ Last updated: 8 Dec 2026 (codelab milestone done; phases 1–3 completed 30 Nov)
 
 ## Stubbed / not yet built
 
-- Screenshots for the README (to be captured during the 11 Dec video
-  session from the same run).
-- Demo video (11 Dec, script ready in DEMO-SCRIPT.md).
+- Screenshots for the README (frames from the demo video can serve).
 
 ## Next steps (submission path)
 
 1. ~~**8 Dec** — codelab~~ DONE (see above).
-2. **11 Dec** — record the demo video from DEMO-SCRIPT.md (<3 min,
-   public YouTube, no copyrighted music).
+2. ~~**11 Dec** — demo video~~ DONE: 124.47 s (2:04), 1920×1080,
+   English narration + burned captions, 7 shots per DEMO-SCRIPT.md,
+   built from a fresh 11 Dec proof run (QEMU had vanished again,
+   restored 8.2.2; run PASS, boot 8 s, 13/13 checks, 1,900 messages
+   0 errors, 64 B avg 32.4 µs, trace 1,284,085 bytes / 44,011 events).
+   File: `~/workspace/goals/qnx-global-hackathon-qnx-forge/files/qnx-forge-demo.mp4`
+   (build script + audio in `demo-work/`, gitignored). Independent QA
+   PASS — every on-screen number matches `out/report.html`; wording
+   corrected vs script where the fresh run differed ("builds or
+   reuses"; msgpass threads rank 1 and 3, so "among the busiest").
+   Still to do at submit time: upload to public YouTube for the
+   Devpost video link (no copyrighted music used).
 3. **12 Dec** — final repo pass: push the fresh public repo (MIT
    license detectable in About), cold-read the build/run
    instructions, draft the Devpost submission (Developer Tooling
