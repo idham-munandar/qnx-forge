@@ -20,6 +20,19 @@ a native QNX message-passing workload that ran *on the target*, and a
 thread/priority summary decoded from a kernel trace captured during
 that workload — plus the full serial boot log.
 
+## Quick start
+
+```console
+git clone https://github.com/idham-munandar/qnx-forge.git
+cd qnx-forge
+./qnx-forge check   # verify the SDP / QEMU / SSH-key environment first
+./qnx-forge         # full pipeline; then open out/report.html
+```
+
+New to QNX? Follow the step-by-step companion tutorial,
+[CODELAB.md](CODELAB.md) — *"From Zero to a Tested QNX 8.0 Target — No
+Hardware Required"* — which explains every step with checkpoints.
+
 ## What it does
 
 1. **Check** — verifies the SDP 8.0 install (`qnxsdp-env.sh`,

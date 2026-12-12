@@ -75,7 +75,7 @@ which is the documented, rehearsed path.
 ## Step 0 — Get QNX Forge
 
 ```console
-$ git clone <repository URL from the project page / submission link>
+$ git clone https://github.com/idham-munandar/qnx-forge.git
 $ cd qnx-forge
 $ ./qnx-forge --help
 ```
