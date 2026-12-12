@@ -1,6 +1,6 @@
 # QNX Forge — Progress
 
-Last updated: 11 Dec 2026 (demo video done; codelab milestone 8 Dec; phases 1–3 completed 30 Nov).
+Last updated: 12 Dec 2026 (public repo pushed; Devpost draft prepared; demo video done 11 Dec; codelab 8 Dec; phases 1–3 completed 30 Nov).
 
 ## Codelab milestone — DONE 8 Dec 2026 (Best Codelab lane, $3,500)
 
@@ -31,10 +31,10 @@ Last updated: 11 Dec 2026 (demo video done; codelab milestone 8 Dec; phases 1–
   flags, report has 13 PASS rows but no "13 of 13" badge, keypair
   both-halves prerequisite, SDP install pointer, aarch64/hardware
   transfer wording).
-- **Remaining for publish (12 Dec)**: insert the real clone URL in
-  CODELAB.md Step 0 once the public repo exists (placeholder until
-  push), then the codelab URL for the Devpost bonus field is the
-  repo's CODELAB.md page (or GitHub Pages if preferred).
+- **Published 12 Dec 2026**: public repo
+  https://github.com/idham-munandar/qnx-forge (branch `main`); real
+  clone URL inserted in CODELAB.md Step 0; codelab URL for the
+  Devpost bonus field is the repo's CODELAB.md page.
 
 ## Phase 3 — DONE and verified end-to-end (flagship workload + kernel trace + polish)
 
@@ -131,9 +131,9 @@ Last updated: 11 Dec 2026 (demo video done; codelab milestone 8 Dec; phases 1–
 
 ## Phase 1 — DONE and verified end-to-end
 
-- **Scaffold**: public-repo-ready layout in `~/workspace/qnx/qnx-forge/`
+- **Scaffold**: public-repo-ready layout
   (README.md, MIT LICENSE, .gitignore, local git repo, first commit `63fa3c4`).
-  Nothing pushed anywhere; no remote created.
+  (Pushed to the public GitHub repo on 12 Dec 2026.)
 - **Core CLI** (`./qnx-forge`, single-file Python 3, stdlib only) with
   subcommands `run` (default), `check`, `build`, `boot`, `report`:
   - `check` — SDP env (`qnxsdp-env.sh`, QNX_HOST/QNX_TARGET), qcc 12.2.0 with
@@ -170,18 +170,16 @@ Last updated: 11 Dec 2026 (demo video done; codelab milestone 8 Dec; phases 1–
    built from a fresh 11 Dec proof run (QEMU had vanished again,
    restored 8.2.2; run PASS, boot 8 s, 13/13 checks, 1,900 messages
    0 errors, 64 B avg 32.4 µs, trace 1,284,085 bytes / 44,011 events).
-   File: `~/workspace/goals/qnx-global-hackathon-qnx-forge/files/qnx-forge-demo.mp4`
-   (build script + audio in `demo-work/`, gitignored). Independent QA
+   (Build script + audio kept locally, gitignored.) Independent QA
    PASS — every on-screen number matches `out/report.html`; wording
    corrected vs script where the fresh run differed ("builds or
    reuses"; msgpass threads rank 1 and 3, so "among the busiest").
    Still to do at submit time: upload to public YouTube for the
    Devpost video link (no copyrighted music used).
-3. **12 Dec** — final repo pass: push the fresh public repo (MIT
-   license detectable in About), cold-read the build/run
-   instructions, draft the Devpost submission (Developer Tooling
-   category; codelab URL in the bonus field; point reviewers at
-   `payload/msgpass.c`, the report, and the trace evidence).
+3. ~~**12 Dec** — final repo pass~~ DONE: public repo pushed (MIT
+   license in repo), clone URL in CODELAB Step 0, README quick
+   start added, cold-read + independent QA PASS, Devpost draft
+   prepared (Developer Tooling; codelab URL included).
 4. **13 Dec** — submit on Devpost (hard deadline 15 Dec 14:00 ET).
 
 ## Blockers
